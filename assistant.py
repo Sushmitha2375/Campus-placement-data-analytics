@@ -1,13 +1,18 @@
 
 import re
 from functools import lru_cache
+
 import pandas as pd
 import core as c
 
 
-# Load Hugging Face LLM
+# ==========================================
+# LOAD HUGGING FACE MODEL
+# ==========================================
+
 @lru_cache(maxsize=1)
 def load():
+
     import torch
     from transformers import AutoTokenizer, AutoModelForCausalLM
 
@@ -25,8 +30,12 @@ def load():
     return tokenizer, model
 
 
-# Generate LLM response
+# ==========================================
+# LLM GENERATION
+# ==========================================
+
 def generate(prompt):
+
     import torch
 
     tokenizer, model = load()
@@ -35,7 +44,10 @@ def generate(prompt):
         [
             {
                 "role": "system",
-                "content": "Follow instructions. Return only requested output."
+                "content": (
+                    "You are a campus placement analytics assistant. "
+                    "Follow instructions and return only the requested output."
+                )
             },
             {
                 "role": "user",
@@ -46,9 +58,13 @@ def generate(prompt):
         add_generation_prompt=True
     )
 
-    inputs = tokenizer(text, return_tensors="pt")
+    inputs = tokenizer(
+        text,
+        return_tensors="pt"
+    )
 
     with torch.inference_mode():
+
         output = model.generate(
             **inputs,
             max_new_tokens=40,
@@ -62,73 +78,286 @@ def generate(prompt):
     )
 
 
-# Format database results
-def format_response(intent, data, question):
+# ==========================================
+# COMMON HELPERS
+# ==========================================
+
+def contains(question, words):
+
+    return any(
+        re.search(
+            r"\b" + re.escape(word) + r"\b",
+            question
+        )
+        for word in words
+    )
+
+
+def get_limit(question, default=10):
+
+    match = re.search(
+        r"\b(?:top|show|list|display|first)\s+(\d+)\b",
+        question
+    )
+
+    if match:
+        return max(1, min(int(match.group(1)), 100))
+
+    return default
+
+
+def student_table(data):
+
+    if data.empty:
+        return "No matching student records were found."
+
+    columns = [
+        "student_id",
+        "student_name",
+        "branch",
+        "cgpa",
+        "internships",
+        "projects",
+        "placed",
+        "salary_lpa",
+        "job_role",
+        "company_type"
+    ]
+
+    result = data[
+        [col for col in columns if col in data.columns]
+    ].copy()
+
+    if "placed" in result.columns:
+
+        result["placed"] = result["placed"].map({
+            1: "Placed",
+            0: "Not placed"
+        }).fillna("Pending")
+
+    return result.rename(columns={
+        "student_id": "Student ID",
+        "student_name": "Student Name",
+        "branch": "Branch",
+        "cgpa": "CGPA",
+        "internships": "Internships",
+        "projects": "Projects",
+        "placed": "Placement Status",
+        "salary_lpa": "Recorded Salary (LPA)",
+        "job_role": "Job Role",
+        "company_type": "Company Type"
+    })
+
+
+# ==========================================
+# SALARY ANALYTICS
+# ==========================================
+
+def salary_response(data, question):
 
     q = question.lower()
 
-    if intent == "summary" and isinstance(data, dict):
+    salary_data = data[
+        (data["placed"] == 1) &
+        (data["salary_lpa"] > 0)
+    ].copy()
 
-        if "how many" in q or "number of" in q:
+    if salary_data.empty:
 
-            if "unplaced" in q or "not placed" in q:
-                return (
-                    f"There are {data['unplaced']:,} "
-                    "unplaced students."
-                )
+        return "No positive salary records were found."
 
-            if "pending" in q:
-                return (
-                    f"There are {data['pending']:,} students "
-                    "with pending placement status."
-                )
+    highest = contains(
+        q,
+        ["highest", "maximum", "largest", "best"]
+    )
 
-            if "placed" in q:
-                return (
-                    f"There are {data['placed']:,} "
-                    "successfully placed students."
-                )
+    lowest = contains(
+        q,
+        ["lowest", "minimum", "least", "smallest"]
+    )
 
-            return (
-                f"There are {data['total']:,} "
-                "students in the selected records."
-            )
+    average = contains(
+        q,
+        ["average", "mean"]
+    )
 
-        if "placement rate" in q or "placement percentage" in q:
-            return (
-                f"The placement rate is "
-                f"**{data['placement_rate']:.2f}%**."
-            )
+    branch_question = contains(
+        q,
+        ["branch", "department", "branches"]
+    )
 
-        if "salary" in q or "package" in q:
-            return (
-                f"The average recorded salary is "
-                f"**{data['average_salary_lpa']:.2f} LPA**."
-            )
+    warning = (
+        "\n\n*Salary values are reported as recorded "
+        "in the dataset; units require verification.*"
+    )
 
-        return (
-            "### Campus Placement Summary\n\n"
-            f"- Total students: {data['total']:,}\n"
-            f"- Placed students: {data['placed']:,}\n"
-            f"- Unplaced students: {data['unplaced']:,}\n"
-            f"- Pending students: {data['pending']:,}\n"
-            f"- Placement rate: {data['placement_rate']:.2f}%\n"
-            f"- Average recorded salary: "
-            f"{data['average_salary_lpa']:.2f} LPA"
+    # Branch-wise salary comparison
+
+    if branch_question:
+
+        stats = (
+            salary_data.groupby("branch")["salary_lpa"]
+            .agg(["count", "mean", "min", "max"])
+            .reset_index()
         )
 
-    if isinstance(data, pd.DataFrame) and data.empty:
-        return "No matching records were found."
+        metric = "mean" if average else (
+            "min" if lowest else "max"
+        )
 
-    return data
+        if highest or lowest:
+
+            index = (
+                stats[metric].idxmin()
+                if lowest
+                else stats[metric].idxmax()
+            )
+
+            row = stats.loc[index]
+
+            description = (
+                "average salary" if average
+                else "minimum salary" if lowest
+                else "maximum salary"
+            )
+
+            return (
+                f"The **{row['branch']}** branch has the "
+                f"{'lowest' if lowest else 'highest'} "
+                f"{description} of "
+                f"**{row[metric]:.2f} LPA**."
+                + warning
+            )
+
+        return stats.round(2).rename(columns={
+            "branch": "Branch",
+            "count": "Placed Students with Salary",
+            "mean": "Average Salary",
+            "min": "Minimum Salary",
+            "max": "Maximum Salary"
+        })
+
+    # Top N highest-paid students
+
+    if contains(q, ["top"]):
+
+        limit = get_limit(q, 5)
+
+        ranked = salary_data.sort_values(
+            "salary_lpa",
+            ascending=False
+        ).head(limit)
+
+        return student_table(ranked)
+
+    # Highest or lowest individual salary
+
+    if highest or lowest:
+
+        value = (
+            salary_data["salary_lpa"].min()
+            if lowest
+            else salary_data["salary_lpa"].max()
+        )
+
+        matches = salary_data[
+            salary_data["salary_lpa"] == value
+        ]
+
+        title = (
+            "Lowest Recorded Salary"
+            if lowest
+            else "Highest Recorded Salary"
+        )
+
+        response = (
+            f"### {title}\n\n"
+            f"**{value:.2f} LPA**\n\n"
+        )
+
+        for _, student in matches.head(20).iterrows():
+
+            response += (
+                f"**Student name:** "
+                f"{student.get('student_name', 'Unavailable')}\n\n"
+
+                f"**Student ID:** "
+                f"{student.get('student_id', 'Unavailable')}\n\n"
+
+                f"**Branch:** "
+                f"{student.get('branch', 'Unavailable')}\n\n"
+
+                f"**CGPA:** "
+                f"{student.get('cgpa', 'Unavailable')}\n\n"
+
+                f"**Job role:** "
+                f"{student.get('job_role', 'Unavailable')}\n\n"
+
+                f"**Company type:** "
+                f"{student.get('company_type', 'Unavailable')}\n\n"
+
+                "---\n\n"
+            )
+
+        if len(matches) > 20:
+
+            response += (
+                f"{len(matches)} students share this salary. "
+                "Showing the first 20 records.\n\n"
+            )
+
+        return response + warning
+
+    # Average salary
+
+    if average:
+
+        value = salary_data["salary_lpa"].mean()
+
+        return (
+            f"The average recorded salary is "
+            f"**{value:.2f} LPA**, calculated from "
+            f"{len(salary_data):,} placed students "
+            "with positive salary records."
+            + warning
+        )
+
+    # General salary summary
+
+    return (
+        "### Salary Summary\n\n"
+
+        f"- Average salary: "
+        f"{salary_data.salary_lpa.mean():.2f} LPA\n"
+
+        f"- Highest salary: "
+        f"{salary_data.salary_lpa.max():.2f} LPA\n"
+
+        f"- Lowest salary: "
+        f"{salary_data.salary_lpa.min():.2f} LPA\n"
+
+        f"- Median salary: "
+        f"{salary_data.salary_lpa.median():.2f} LPA\n"
+
+        f"- Students with salary records: "
+        f"{len(salary_data):,}"
+
+        + warning
+    )
 
 
-# Branch placement comparison
+# ==========================================
+# BRANCH PLACEMENT COMPARISON
+# ==========================================
+
 def branch_comparison(data, question):
 
-    records = data[data["placed"].isin([0, 1])]
+    records = data[
+        data["placed"].isin([0, 1])
+    ]
 
     if records.empty:
+
         return "No confirmed placement records are available."
 
     stats = (
@@ -141,26 +370,50 @@ def branch_comparison(data, question):
 
     q = question.lower()
 
-    if any(word in q for word in ["highest", "best", "maximum"]):
+    highest = contains(
+        q,
+        ["highest", "best", "maximum"]
+    )
 
-        best = stats.loc[stats["placement_rate"].idxmax()]
+    lowest = contains(
+        q,
+        ["lowest", "least", "minimum"]
+    )
 
-        return (
-            f"The **{best['branch']}** branch has the highest "
-            f"placement rate of **{best['placement_rate']:.2f}%**.\n\n"
-            f"{int(best['sum'])} out of {int(best['count'])} "
-            "students with confirmed outcomes are placed."
+    count_question = contains(
+        q,
+        ["number", "count", "most", "fewest"]
+    ) and not contains(
+        q,
+        ["rate", "percentage"]
+    )
+
+    metric = "sum" if count_question else "placement_rate"
+
+    if highest or lowest or contains(q, ["most", "fewest"]):
+
+        lowest = lowest or contains(q, ["fewest"])
+
+        index = (
+            stats[metric].idxmin()
+            if lowest
+            else stats[metric].idxmax()
         )
 
-    if any(word in q for word in ["lowest", "least", "minimum"]):
-
-        worst = stats.loc[stats["placement_rate"].idxmin()]
+        row = stats.loc[index]
 
         return (
-            f"The **{worst['branch']}** branch has the lowest "
-            f"placement rate of **{worst['placement_rate']:.2f}%**.\n\n"
-            f"{int(worst['sum'])} out of {int(worst['count'])} "
-            "students with confirmed outcomes are placed."
+            f"### {'Lowest' if lowest else 'Highest'} "
+            "Branch Placement Result\n\n"
+
+            f"**Branch:** {row['branch']}\n\n"
+
+            f"**Placement rate:** "
+            f"{row['placement_rate']:.2f}%\n\n"
+
+            f"**Placed students:** {int(row['sum']):,}\n\n"
+
+            f"**Confirmed students:** {int(row['count']):,}"
         )
 
     return stats[
@@ -173,260 +426,601 @@ def branch_comparison(data, question):
     }).round(2)
 
 
-# Main AI assistant
-def answer(question, use_llm=True):
+# ==========================================
+# PLACEMENT SUMMARY
+# ==========================================
 
-    d = c.read()
-    q = question.lower().strip()
+def placement_summary(data, question):
+
+    q = question.lower()
+
+    s = c.summary(data)
+
+    if contains(
+        q,
+        ["how many", "number of", "count", "total"]
+    ):
+
+        if contains(q, ["unplaced", "not placed"]):
+
+            return (
+                f"There are **{s['unplaced']:,}** "
+                "unplaced students."
+            )
+
+        if contains(q, ["pending"]):
+
+            return (
+                f"There are **{s['pending']:,}** "
+                "students with pending placement status."
+            )
+
+        if contains(q, ["placed"]):
+
+            return (
+                f"There are **{s['placed']:,}** "
+                "successfully placed students."
+            )
+
+        return (
+            f"There are **{s['total']:,}** "
+            "students in the selected records."
+        )
+
+    if contains(
+        q,
+        ["placement rate", "placement percentage"]
+    ):
+
+        return (
+            f"The placement rate is "
+            f"**{s['placement_rate']:.2f}%**.\n\n"
+            "Pending outcomes are excluded."
+        )
+
+    return (
+        "### Campus Placement Summary\n\n"
+
+        f"- Total students: **{s['total']:,}**\n"
+        f"- Placed students: **{s['placed']:,}**\n"
+        f"- Unplaced students: **{s['unplaced']:,}**\n"
+        f"- Pending students: **{s['pending']:,}**\n"
+        f"- Placement rate: **{s['placement_rate']:.2f}%**"
+    )
+
+
+# ==========================================
+# MAIN AI ASSISTANT
+# ==========================================
+
+def answer(question, use_llm=True):
 
     label = "Campus Placement AI Assistant"
 
+    q = question.lower().strip()
+
     if not q:
+
         return label, "Please enter a question."
 
-    if q in ["hi", "hello", "hey", "good morning"]:
+    if q.strip("!.?") in [
+        "hi",
+        "hello",
+        "hey",
+        "good morning",
+        "good evening"
+    ]:
+
         return label, (
-            "Hello! I am your Campus Placement AI Assistant. "
-            "You can ask me about student records, placement "
-            "rates, salaries, CGPA, internships and skills."
+            "Hello! I am your Campus Placement AI Assistant.\n\n"
+
+            "You can ask me about student details, placement "
+            "statistics, highest salaries, branch performance, "
+            "CGPA, internships, projects and technical skills."
         )
 
-    # Search student by ID
-    ids = re.findall(r"\bS\d+\b", question, re.I)
+    try:
 
-    if not ids:
+        d = c.read()
+
+        if d.empty:
+
+            return label, "The student database is empty."
+
+        # ----------------------------------
+        # STUDENT ID SEARCH
+        # ----------------------------------
+
         ids = re.findall(
-            r"\b(?:student\s+id|id)\s*[:=]?\s*([\w-]+)",
+            r"\bS\d+\b",
             question,
             re.I
         )
 
-    if ids:
-        match = d[
-            d["student_id"].astype(str).str.lower().isin(
-                [i.lower() for i in ids]
+        if not ids:
+
+            ids = re.findall(
+                r"\b(?:student\s+id|id)\s*[:=]?\s*([\w-]+)",
+                question,
+                re.I
             )
-        ]
 
-        return label, format_response(
-            "student", match, question
-        )
+        if ids:
 
-    # Search student by name
-    if "student_name" in d.columns:
+            match = d[
+                d["student_id"].astype(str).str.lower().isin(
+                    [i.lower() for i in ids]
+                )
+            ]
 
-        match = d[
-            d["student_name"].fillna("").map(
-                lambda name: bool(name) and bool(
-                    re.search(
-                        r"\b" + re.escape(str(name).lower()) + r"\b",
-                        q
+            if match.empty:
+
+                return label, "Student ID not found."
+
+            if contains(q, ["salary", "package", "ctc"]):
+
+                return label, salary_response(match, q)
+
+            return label, student_table(match)
+
+        # ----------------------------------
+        # STUDENT NAME SEARCH
+        # ----------------------------------
+
+        if "student_name" in d.columns:
+
+            match = d[
+                d["student_name"].fillna("").map(
+                    lambda name: bool(name) and bool(
+                        re.search(
+                            r"\b" +
+                            re.escape(str(name).lower()) +
+                            r"\b",
+                            q
+                        )
                     )
                 )
-            )
-        ]
-
-        if not match.empty:
-            return label, match
-
-    # Filter by branch
-    branches = [
-        str(branch)
-        for branch in d["branch"].dropna().unique()
-        if re.search(
-            r"\b" + re.escape(str(branch).lower()) + r"\b",
-            q
-        )
-    ]
-
-    if branches:
-        d = d[d["branch"].isin(branches)]
-
-    # Direct student listing
-    if any(word in q for word in ["show", "list", "display"]):
-
-        limit_match = re.search(r"\b(\d+)\b", q)
-        limit = min(int(limit_match.group(1)), 100) if limit_match else 10
-
-        if "unplaced" in q or "not placed" in q:
-            result = d[d["placed"] == 0].head(limit)
-            return label, format_response(
-                "students", result, question
-            )
-
-        if "pending" in q:
-            result = d[~d["placed"].isin([0, 1])].head(limit)
-            return label, format_response(
-                "students", result, question
-            )
-
-        if "placed" in q:
-            result = d[d["placed"] == 1].head(limit)
-            return label, format_response(
-                "students", result, question
-            )
-
-    # Branch comparison
-    if (
-        "branch" in q or "department" in q
-    ) and any(
-        word in q for word in [
-            "highest", "lowest", "best", "least",
-            "maximum", "minimum", "compare",
-            "placement rate", "placement percentage"
-        ]
-    ):
-        return label, branch_comparison(d, question)
-
-    # Pending student predictions
-    def pending_predictions():
-        predictions = c.predictions(d)
-
-        columns = [
-            key for key in [
-                "student_id",
-                "branch",
-                "placement_score",
-                "predicted_placed"
             ]
-            if key in predictions.columns
+
+            if not match.empty:
+
+                if contains(q, ["salary", "package", "ctc"]):
+
+                    return label, salary_response(match, q)
+
+                return label, student_table(match)
+
+        # ----------------------------------
+        # BRANCH FILTER
+        # ----------------------------------
+
+        branches = [
+            branch
+            for branch in d["branch"].dropna().unique()
+            if re.search(
+                r"\b" +
+                re.escape(str(branch).lower()) +
+                r"\b",
+                q
+            )
         ]
 
-        return predictions[columns]
+        if branches:
 
-    # Restricted database tools
-    tools = {
+            d = d[d["branch"].isin(branches)]
 
-        "summary": lambda: c.summary(d),
+        # ----------------------------------
+        # SALARY QUESTIONS
+        # ----------------------------------
 
-        "branch": lambda: c.grouped(d, "branch"),
+        if contains(
+            q,
+            ["salary", "salaries", "package", "packages", "ctc"]
+        ):
 
-        "internships": lambda: c.grouped(d, "internships"),
+            return label, salary_response(d, q)
 
-        "projects": lambda: c.grouped(d, "projects"),
+        # ----------------------------------
+        # PLACEMENT STATUS LISTS
+        # ----------------------------------
 
-        "skills": lambda: c.grouped(d, "skill_score"),
+        if contains(
+            q,
+            ["show", "list", "display"]
+        ):
 
-        "cgpa": lambda: c.grouped(
-            d.assign(cgpa_band=d["cgpa"].round()),
-            "cgpa_band"
-        ),
+            limit = get_limit(q)
 
-        "salary": lambda: d[
-            (d["placed"] == 1) &
-            (d["salary_lpa"] > 0)
-        ].groupby("branch")["salary_lpa"].agg(
-            ["count", "mean", "min", "max"]
-        ).reset_index(),
+            if contains(q, ["unplaced", "not placed"]):
 
-        "pending": pending_predictions,
+                result = d[d["placed"] == 0]
 
-        "python": lambda: c.grouped(d, "python_skill"),
+                return label, student_table(
+                    result.head(limit)
+                )
 
-        "dsa": lambda: c.grouped(d, "dsa_skill"),
+            if contains(q, ["pending"]) and not contains(
+                q,
+                ["prediction", "predictions", "predict"]
+            ):
 
-        "aptitude": lambda: c.grouped(
-            d.assign(
-                aptitude_band=(d["aptitude_score"] // 10) * 10
+                result = d[
+                    ~d["placed"].isin([0, 1])
+                ]
+
+                return label, student_table(
+                    result.head(limit)
+                )
+
+            if contains(q, ["placed"]):
+
+                result = d[d["placed"] == 1]
+
+                return label, student_table(
+                    result.head(limit)
+                )
+
+        # ----------------------------------
+        # TOP STUDENTS BY CGPA
+        # ----------------------------------
+
+        if contains(q, ["cgpa", "gpa"]) and contains(
+            q,
+            ["top", "highest", "lowest", "maximum", "minimum"]
+        ):
+
+            lowest = contains(
+                q,
+                ["lowest", "minimum"]
+            )
+
+            records = d.dropna(subset=["cgpa"])
+
+            if records.empty:
+
+                return label, "No CGPA records were found."
+
+            if contains(q, ["top"]):
+
+                ranked = records.sort_values(
+                    "cgpa",
+                    ascending=lowest
+                ).head(get_limit(q, 5))
+
+                return label, student_table(ranked)
+
+            value = (
+                records.cgpa.min()
+                if lowest
+                else records.cgpa.max()
+            )
+
+            matches = records[
+                records.cgpa == value
+            ]
+
+            return label, student_table(matches)
+
+        # ----------------------------------
+        # BRANCH COMPARISON
+        # ----------------------------------
+
+        if contains(
+            q,
+            ["branch", "branches", "department"]
+        ) and contains(
+            q,
+            [
+                "highest",
+                "lowest",
+                "best",
+                "least",
+                "maximum",
+                "minimum",
+                "compare",
+                "most",
+                "fewest",
+                "placement rate",
+                "placement percentage"
+            ]
+        ):
+
+            return label, branch_comparison(d, q)
+
+        # ----------------------------------
+        # GENERAL PLACEMENT QUESTIONS
+        # ----------------------------------
+
+        analytical_words = [
+            "internship",
+            "internships",
+            "project",
+            "projects",
+            "cgpa",
+            "skill",
+            "skills",
+            "python",
+            "dsa",
+            "aptitude",
+            "backlogs"
+        ]
+
+        if not contains(q, analytical_words):
+
+            if contains(
+                q,
+                [
+                    "how many",
+                    "number of",
+                    "total students",
+                    "placement rate",
+                    "placement percentage",
+                    "placement summary",
+                    "overall placement",
+                    "count"
+                ]
+            ):
+
+                return label, placement_summary(d, q)
+
+        # ----------------------------------
+        # PENDING PREDICTIONS
+        # ----------------------------------
+
+        def pending_predictions():
+
+            pending = d[
+                ~d["placed"].isin([0, 1])
+            ]
+
+            if pending.empty:
+
+                return "No pending students are available."
+
+            predictions = c.predictions(pending)
+
+            columns = [
+                key for key in [
+                    "student_id",
+                    "branch",
+                    "placement_score",
+                    "predicted_placed"
+                ]
+                if key in predictions.columns
+            ]
+
+            return predictions[columns]
+
+        # ----------------------------------
+        # RESTRICTED ANALYTICS TOOLS
+        # ----------------------------------
+
+        tools = {
+
+            "summary": lambda: placement_summary(d, q),
+
+            "branch": lambda: branch_comparison(d, q),
+
+            "salary": lambda: salary_response(d, q),
+
+            "internships": lambda: c.grouped(
+                d,
+                "internships"
             ),
-            "aptitude_band"
-        )
-    }
 
-    intent = None
+            "projects": lambda: c.grouped(
+                d,
+                "projects"
+            ),
 
-    # Fast rule-based recognition for common questions
-    if any(word in q for word in ["how many", "number of"]):
-        if not any(word in q for word in [
-            "internship", "project", "cgpa", "skill",
-            "python", "dsa", "aptitude"
-        ]):
-            intent = "summary"
+            "skills": lambda: c.grouped(
+                d,
+                "skill_score"
+            ),
 
-    if intent is None and any(word in q for word in [
-        "average salary", "average package",
-        "overall placement", "placement summary",
-        "total students"
-    ]):
-        intent = "summary"
+            "cgpa": lambda: c.grouped(
+                d.assign(
+                    cgpa_band=d["cgpa"].round()
+                ),
+                "cgpa_band"
+            ),
 
-    if intent is None and (
-        "placement rate" in q or "placement percentage" in q
-    ) and not any(word in q for word in [
-        "cgpa", "internship", "project", "skill",
-        "python", "dsa", "aptitude"
-    ]):
-        intent = "summary"
+            "python": lambda: c.grouped(
+                d,
+                "python_skill"
+            ),
 
-    # Keyword recognition
-    if intent is None:
+            "dsa": lambda: c.grouped(
+                d,
+                "dsa_skill"
+            ),
 
-        keywords = {
-            "salary": ["salary", "package", "ctc"],
-            "internships": ["internship"],
-            "projects": ["project"],
-            "cgpa": ["cgpa", "gpa"],
-            "python": ["python"],
-            "dsa": ["dsa", "data structures"],
-            "aptitude": ["aptitude"],
-            "skills": ["skill"],
-            "pending": ["pending", "prediction", "predict"],
-            "branch": ["branch", "department"],
-            "summary": ["summary", "statistics", "overview"]
+            "ml": lambda: c.grouped(
+                d,
+                "ml_skill"
+            ),
+
+            "web": lambda: c.grouped(
+                d,
+                "web_dev_skill"
+            ),
+
+            "backlogs": lambda: c.grouped(
+                d,
+                "backlogs"
+            ),
+
+            "aptitude": lambda: c.grouped(
+                d.assign(
+                    aptitude_band=(
+                        d["aptitude_score"] // 10
+                    ) * 10
+                ),
+                "aptitude_band"
+            ),
+
+            "pending": pending_predictions
         }
 
+        # ----------------------------------
+        # FAST INTENT RECOGNITION
+        # ----------------------------------
+
+        keywords = {
+
+            "internships": [
+                "internship",
+                "internships"
+            ],
+
+            "projects": [
+                "project",
+                "projects"
+            ],
+
+            "cgpa": [
+                "cgpa",
+                "gpa"
+            ],
+
+            "python": [
+                "python"
+            ],
+
+            "dsa": [
+                "dsa",
+                "data structures"
+            ],
+
+            "ml": [
+                "machine learning",
+                "ml"
+            ],
+
+            "web": [
+                "web development",
+                "web dev"
+            ],
+
+            "aptitude": [
+                "aptitude"
+            ],
+
+            "backlogs": [
+                "backlog",
+                "backlogs"
+            ],
+
+            "skills": [
+                "skill",
+                "skills"
+            ],
+
+            "pending": [
+                "pending",
+                "predict",
+                "prediction",
+                "predictions"
+            ],
+
+            "branch": [
+                "branch",
+                "branches",
+                "department"
+            ],
+
+            "summary": [
+                "summary",
+                "overview",
+                "statistics"
+            ]
+        }
+
+        intent = None
+
         for tool, words in keywords.items():
-            if any(word in q for word in words):
+
+            if contains(q, words):
+
                 intent = tool
+
                 break
 
-    # Hugging Face LLM for unfamiliar questions
-    if intent is None and use_llm:
+        # ----------------------------------
+        # HUGGING FACE LLM FALLBACK
+        # ----------------------------------
 
-        try:
-            result = generate(
-                "Choose exactly one tool name from: "
-                + ", ".join(tools)
-                + ", unsupported. "
-                + "Question: "
-                + question
-            ).strip().lower()
+        if intent is None and use_llm:
 
-            result = result.strip(" .`\"'")
+            try:
 
-            if result in tools:
-                intent = result
+                prompt = (
+                    "Choose exactly one tool name from: "
+                    + ", ".join(tools.keys())
+                    + ", unsupported.\n"
+                    + "Question: "
+                    + question
+                )
 
-        except Exception as error:
-            c.log("LLM fallback", str(error))
+                result = generate(
+                    prompt
+                ).strip().lower()
 
-    # Handle unsupported questions
-    if intent is None:
-        return label, (
-            "I could not identify a supported database query. "
-            "Please ask about student records, placement rates, "
-            "branches, salaries, CGPA, internships, projects "
-            "or technical skills."
-        )
+                result = result.strip(" .`\"'")
 
-    # Execute selected tool
-    try:
+                if result in tools:
 
-        data = tools[intent]()
+                    intent = result
 
-        response = format_response(
-            intent,
-            data,
-            question
-        )
+            except Exception as error:
 
-        return label, response
+                c.log(
+                    "LLM fallback",
+                    str(error)
+                )
+
+        # ----------------------------------
+        # UNSUPPORTED QUESTIONS
+        # ----------------------------------
+
+        if intent is None:
+
+            return label, (
+                "I could not identify a supported query.\n\n"
+
+                "Try asking:\n\n"
+
+                "- Which student got the highest salary?\n"
+                "- Show top 5 salary students.\n"
+                "- Which branch has the highest placement rate?\n"
+                "- How many students are unplaced?\n"
+                "- Show student S1001.\n"
+                "- Analyse Python skills.\n"
+                "- Analyse internships."
+            )
+
+        # ----------------------------------
+        # EXECUTE SELECTED TOOL
+        # ----------------------------------
+
+        result = tools[intent]()
+
+        if isinstance(result, pd.DataFrame):
+
+            if result.empty:
+
+                return label, "No matching records were found."
+
+        return label, result
 
     except Exception as error:
 
-        c.log("Assistant error", str(error))
+        c.log(
+            "Assistant error",
+            str(error)
+        )
 
         return label, (
-            "Unable to retrieve the requested information. "
+            "Unable to retrieve the requested information.\n\n"
             f"Error: {error}"
         )
